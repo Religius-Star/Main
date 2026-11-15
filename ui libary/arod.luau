@@ -63,13 +63,34 @@ local T = {
 
 -- Tweens that are still running. A theme change finishes them first (see _finishRunningTweens), so a fade
 -- that was heading for the old accent cannot land on it after the switch.
+-- A fade toward the accent remembers that: the Rainbow theme moves the accent while the fade runs, so the fade
+-- ends on the accent as it is when the fade ends, not on the one it started with.
 local _tweenSeq = 0
-local _running = setmetatable({}, { __mode = "k" })   -- tween -> { obj, props, seq }
+local _running = setmetatable({}, { __mode = "k" })   -- tween -> { obj, props, seq, toAccent }
 local function tw(obj, t, props)
 	local tween = TweenService:Create(obj, TweenInfo.new(t, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), props)
 	_tweenSeq += 1
-	_running[tween] = { obj = obj, props = props, seq = _tweenSeq }
-	tween.Completed:Connect(function() _running[tween] = nil end)
+	local toAccent = nil   -- the props this fade takes to the accent of this moment
+	for prop, goal in pairs(props) do
+		if goal == T.ACCENT then
+			toAccent = toAccent or {}
+			toAccent[prop] = true
+		end
+	end
+	_running[tween] = { obj = obj, props = props, seq = _tweenSeq, toAccent = toAccent }
+	tween.Completed:Connect(function()
+		_running[tween] = nil
+		if toAccent then
+			local now = T.ACCENT
+			for prop in pairs(toAccent) do
+				local goal = props[prop]
+				if goal ~= now then
+					-- only if the fade got there: a fade that was cancelled, or overridden, left something else
+					pcall(function() if obj[prop] == goal then obj[prop] = now end end)
+				end
+			end
+		end
+	end)
 	tween:Play()
 end
 local function twFast(obj, props) tw(obj, 0.12, props) end
@@ -133,10 +154,16 @@ end
 --   Lib:Themes()             names of all themes, in order
 --   Lib:AddTheme(name, {})   your own theme: any of BG SURFACE SURFACE2 BORDER ACCENT ACCENT_DIM TEXT TEXT_DIM
 --                            (colors you leave out come from Crimson; every color must be different)
---   Lib:ThemeColors(name?)   a copy of a theme's colors (the one in use when no name is given)
+--   Lib:ThemeColors(name?)   a copy of a theme's colors (the colors in use right now when no name is given)
+--   Lib:SetRainbowSpeed(s)   seconds for one trip round the Rainbow colors, 2 to 120 (12 to start with)
+--   Lib:GetRainbowSpeed()
 --   Window:ThemePicker()     a dropdown that switches the theme (also on folders); register it with a
 --                            config and the theme is saved and loaded with it:
 --                                Cfg:Register("theme", Window:ThemePicker(), "Crimson")
+--
+-- Built in: Crimson, Ocean, Emerald, Violet, Sunset and Rose (the dark base, one accent each), Colorful (the
+-- whole base tinted indigo, with a pink accent) and Rainbow (the dark base, with an accent that goes round the
+-- colors for as long as the theme is in use; ThemeColors("Rainbow") is the color it starts on).
 -- ============================================================
 local _PALETTE = { "BG", "SURFACE", "SURFACE2", "BORDER", "ACCENT", "ACCENT_DIM", "TEXT", "TEXT_DIM" }
 
@@ -170,6 +197,59 @@ _preset("Violet",  Color3.fromRGB(139, 92, 246), Color3.fromRGB(63, 42, 111))
 _preset("Sunset",  Color3.fromRGB(217, 95, 10),  Color3.fromRGB(98, 43, 5))
 _preset("Rose",    Color3.fromRGB(225, 60, 140), Color3.fromRGB(101, 27, 63))
 
+-- Colorful: the base is tinted as well (indigo surfaces, a violet border, lavender text) with a pink accent
+_defineTheme("Colorful", {
+	BG         = Color3.fromRGB(24,  16,  48),
+	SURFACE    = Color3.fromRGB(36,  26,  72),
+	SURFACE2   = Color3.fromRGB(50,  36,  96),
+	BORDER     = Color3.fromRGB(92,  72,  160),
+	ACCENT     = Color3.fromRGB(240, 70,  150),
+	ACCENT_DIM = Color3.fromRGB(100, 26,  72),
+	TEXT       = Color3.fromRGB(250, 242, 255),
+	TEXT_DIM   = Color3.fromRGB(170, 150, 210),
+})
+
+-- Rainbow: the dark base, with an accent that goes round the colors while the theme is in use.
+-- The 60 colors are points round a ring of colors that are all equally bright (the same light text and the same
+-- dark surfaces read well on every one of them). Between two points the color is blended, and always rounded to
+-- whole RGB values: the repaint finds colors by exact match, so every color has to be one fromRGB can make again.
+local _RAINBOW = "Rainbow"
+local _RAINBOW_ANCHORS = {
+	{221, 94, 89}, {220, 96, 76}, {219, 98, 62}, {216, 101, 47}, {214, 103, 28}, {208, 108, 4},
+	{200, 113, 4}, {191, 118, 4}, {184, 122, 7}, {177, 125, 8}, {170, 128, 8}, {163, 131, 4},
+	{156, 134, 0}, {149, 136, 1}, {140, 139, 7}, {131, 142, 6}, {120, 145, 5}, {106, 148, 6},
+	{90, 150, 28}, {73, 152, 47}, {51, 154, 62}, {9, 155, 75}, {1, 155, 94}, {5, 154, 107},
+	{8, 153, 118}, {3, 152, 127}, {11, 152, 134}, {1, 151, 141}, {4, 151, 148}, {12, 150, 154},
+	{1, 149, 161}, {1, 148, 168}, {10, 148, 174}, {2, 147, 182}, {6, 145, 190}, {3, 144, 199},
+	{8, 142, 210}, {13, 140, 224}, {50, 137, 228}, {71, 134, 230}, {88, 131, 232}, {102, 128, 233},
+	{115, 125, 232}, {127, 122, 231}, {138, 119, 228}, {148, 116, 225}, {157, 113, 220}, {165, 110, 214},
+	{174, 107, 208}, {181, 105, 201}, {188, 102, 193}, {194, 100, 185}, {200, 98, 176}, {205, 96, 166},
+	{209, 95, 156}, {213, 93, 146}, {216, 92, 135}, {218, 92, 124}, {220, 92, 113}, {221, 93, 101},
+}
+local _RAINBOW_MIN, _RAINBOW_MAX = 2, 120   -- the seconds one trip may take
+local _rainbowSeconds = 12                  -- seconds for one trip round the colors
+
+-- the accent and the dim accent for a place on the ring: 0 to 1, and 1 is the same place as 0
+local function _rainbowAt(phase: number)
+	local n = #_RAINBOW_ANCHORS
+	local pos = (phase % 1) * n
+	local i = math.floor(pos)
+	local f = pos - i
+	local a = _RAINBOW_ANCHORS[i % n + 1]
+	local b = _RAINBOW_ANCHORS[(i + 1) % n + 1]
+	local r  = math.floor(a[1] + (b[1] - a[1]) * f + 0.5)
+	local g  = math.floor(a[2] + (b[2] - a[2]) * f + 0.5)
+	local bl = math.floor(a[3] + (b[3] - a[3]) * f + 0.5)
+	return Color3.fromRGB(r, g, bl),
+		Color3.fromRGB(math.floor(r * 0.45 + 0.5), math.floor(g * 0.45 + 0.5), math.floor(bl * 0.45 + 0.5))
+end
+
+do   -- the theme as ThemeColors("Rainbow") gives it: the color it starts on
+	local p = _copyPalette(_BASE)
+	p.ACCENT, p.ACCENT_DIM = _rainbowAt(0)
+	_defineTheme(_RAINBOW, p)
+end
+
 -- which properties carry palette colors, per class (reading a property a class does not have is an error)
 local _THEME_PROPS = {
 	Frame          = { "BackgroundColor3" },
@@ -192,23 +272,39 @@ local function _finishRunningTweens()
 		_running[it.tween] = nil
 		pcall(function() it.tween:Cancel() end)
 		for prop, goal in pairs(it.e.props) do
-			pcall(function() it.e.obj[prop] = goal end)
+			-- a fade toward the accent ends on the accent of this moment (Rainbow moves it), which the repaint
+			-- that follows knows as the old accent
+			local toAccent = it.e.toAccent and it.e.toAccent[prop]
+			pcall(function() it.e.obj[prop] = toAccent and T.ACCENT or goal end)
 		end
 	end
 end
 
+local function _readProp(obj: any, prop: string): any
+	return obj[prop]
+end
+
 -- Give every color of the old theme the matching color of the new one. One pass: each color is read once and
 -- written once, so a theme whose colors are the old ones moved over (BG becomes what SURFACE was) is safe.
+-- Only the colors that change are looked for (Rainbow changes two of the eight, many times a second).
 local function _repaint(old: any, new: any)
+	local from, to, n = {}, {}, 0
+	for _, k in ipairs(_PALETTE) do
+		if new[k] ~= old[k] then
+			n += 1
+			from[n], to[n] = old[k], new[k]
+		end
+	end
+	if n == 0 then return end
 	for _, obj in ipairs(_gui:GetDescendants()) do
 		local props = _THEME_PROPS[obj.ClassName]
 		if props then
 			for _, prop in ipairs(props) do
-				local ok, cur = pcall(function() return obj[prop] end)
+				local ok, cur = pcall(_readProp, obj, prop)
 				if ok and cur ~= nil then
-					for _, k in ipairs(_PALETTE) do
-						if cur == old[k] then
-							if new[k] ~= old[k] then obj[prop] = new[k] end
+					for i = 1, n do
+						if cur == from[i] then
+							obj[prop] = to[i]
 							break
 						end
 					end
@@ -216,6 +312,38 @@ local function _repaint(old: any, new: any)
 			end
 		end
 	end
+end
+
+-- Rainbow runs on RunService.Heartbeat, and only while the theme is in use. The colors do not change on every
+-- frame, because every change repaints the whole UI: they change about every 2.5 degrees of hue (12 times a
+-- second on the 12 second loop, never more than 30 or fewer than 5 times a second). How far they have gone round
+-- comes from the time that passed, so a slow frame rate makes the steps bigger, not the loop longer.
+local _rainbowConn = nil
+local _rainbowPhase = 0   -- where on the ring the colors are now: 0 to 1
+local _rainbowSince = 0   -- seconds that passed since the colors last changed
+
+local function _rainbowStop()
+	if _rainbowConn then
+		_rainbowConn:Disconnect()
+		_rainbowConn = nil
+	end
+end
+
+local function _rainbowStep(dt: number)
+	if _gui.Parent == nil then _rainbowStop() return end   -- the UI is gone (the script ran again): stop by itself
+	_rainbowSince += dt
+	if _rainbowSince < math.clamp(_rainbowSeconds * 2.5 / 360, 1 / 30, 0.2) then return end
+	_rainbowPhase = (_rainbowPhase + _rainbowSince / _rainbowSeconds) % 1
+	_rainbowSince = 0
+	local old = _copyPalette(T)
+	T.ACCENT, T.ACCENT_DIM = _rainbowAt(_rainbowPhase)
+	_repaint(old, T)
+end
+
+local function _rainbowStart()
+	_rainbowStop()
+	_rainbowPhase, _rainbowSince = 0, 0
+	_rainbowConn = RunService.Heartbeat:Connect(_rainbowStep)
 end
 
 function Lib:GetTheme(): string
@@ -228,8 +356,11 @@ function Lib:Themes()
 	return out
 end
 
+-- With no name: the colors in use right now (for Rainbow, the color it has at this moment).
+-- With a name: the theme as it is defined (for Rainbow, the color it starts on).
 function Lib:ThemeColors(name: string?): any
-	local p = _themes[name or _theme]
+	if name == nil then return _copyPalette(T) end
+	local p = _themes[name]
 	return p and _copyPalette(p) or nil
 end
 
@@ -239,13 +370,34 @@ function Lib:SetTheme(name: string)
 	if not new then return false, "Unknown theme '" .. tostring(name) .. "'" end
 	if name ~= _theme then
 		_finishRunningTweens()
+		_rainbowStop()
 		local old = _copyPalette(T)
 		for _, k in ipairs(_PALETTE) do T[k] = new[k] end
 		_theme = name
 		_repaint(old, new)
+		if name == _RAINBOW then _rainbowStart() end
 	end
 	for _, dd in ipairs(_pickers) do pcall(function() dd:Set(name) end) end
 	return true, name
+end
+
+-- Seconds for one trip round the Rainbow colors, 2 to 120. Works whether or not Rainbow is in use.
+-- Returns true, seconds  or  false, reason
+function Lib:SetRainbowSpeed(seconds: number)
+	if type(seconds) ~= "number" or seconds ~= seconds or seconds < _RAINBOW_MIN or seconds > _RAINBOW_MAX then
+		return false, "The speed is the seconds for one trip round the colors: a number from " .. _RAINBOW_MIN .. " to " .. _RAINBOW_MAX
+	end
+	if _rainbowConn then
+		-- the time since the colors last changed passed at the old speed; count it that way, so they do not jump
+		_rainbowPhase = (_rainbowPhase + _rainbowSince / _rainbowSeconds) % 1
+		_rainbowSince = 0
+	end
+	_rainbowSeconds = seconds
+	return true, seconds
+end
+
+function Lib:GetRainbowSpeed(): number
+	return _rainbowSeconds
 end
 
 -- Returns true  or  false, reason
