@@ -56,7 +56,9 @@ local T = {
 	TEXT       = Color3.fromRGB(240, 240, 245),
 	TEXT_DIM   = Color3.fromRGB(120, 120, 135),
 	TITLE_H    = 36,
-	WIN_W      = 200,
+	WIN_W      = 200,   -- the widest a window gets
+	WIN_MIN_W  = 160,   -- the narrowest: when more windows than this fit are open, they stack instead of shrinking more
+	WIN_GAP    = 8,     -- the least space between two windows side by side
 	WIN_MAR    = 12,
 	WIN_Y      = 8,
 }
@@ -109,6 +111,8 @@ local WIN_Y   = T.WIN_Y
 local _windows: {any}          = {}
 local _loaded: boolean         = false
 local _pendingShow: {() -> ()} = {}
+local _zTop: number            = 9   -- the ZIndex of the window in front (the first window gets 10)
+local _layoutAvail: number     = 0   -- the screen width the windows were last placed for
 
 local function _corner(obj: GuiObject, r: number?)
 	local c = Instance.new("UICorner", obj)
@@ -437,28 +441,63 @@ local function _makeThemePicker(target: any, headerText: string?, icon: any): an
 	return P
 end
 
+-- ============================================================
+-- WINDOW PLACES  (side by side while they fit; stacked like a staircase when they do not)
+-- ============================================================
+-- #region winlayout
+-- Plain Lua on purpose (no type annotations) so it can be tested outside Roblox.
+--   n     : how many windows are shown
+--   avail : width of the usable screen
+--   o     : { maxW, minW, margin, gap } = the widest and narrowest a window gets, the space at the screen's
+--           edges, and the least space between two windows
+-- Returns one { x, w } per window, left to right, in whole pixels. The windows are as wide as the screen
+-- allows (never wider than maxW, never narrower than minW). The first starts at the left margin and the last
+-- ends at the right margin. At minW the gaps are used up and the windows overlap: each one shows its left
+-- part and the next one covers the rest, like a staircase.
+local function _layoutWindows(n, avail, o)
+	local slots = {}
+	if n < 1 then return slots end   -- nothing to place (and nothing to divide by)
+	local inner = avail - o.margin * 2
+	local fit = math.floor((inner - (n - 1) * o.gap) / n)   -- the widest they could all be, with the least gap between
+	local w = math.min(o.maxW, math.max(fit, o.minW))
+	local step = n > 1 and (inner - w) / (n - 1) or 0         -- from the left edge of one window to the next one's
+	for i = 1, n do
+		local x = math.floor(o.margin + (i - 1) * step + 0.5)
+		slots[i] = { x = math.max(0, math.min(x, avail - w)), w = w }
+	end
+	return slots
+end
+-- #endregion winlayout
+local _WIN_LAYOUT = { maxW = WIN_W, minW = T.WIN_MIN_W, margin = WIN_MAR, gap = T.WIN_GAP }
+
+-- The width of the usable screen: the ScreenGui's own (it leaves out the notch and rounded corners of a
+-- phone), or the camera's until the ScreenGui has been measured. 0 when neither is known yet.
+local function _screenWidth(): number
+	local size = _gui.AbsoluteSize
+	if size and size.X > 0 then return size.X end
+	local camera = workspace.CurrentCamera
+	return camera and camera.ViewportSize.X or 0
+end
+
 local function _reposition()
-	local vis: {Frame} = {}
+	local vis: {any} = {}
 	for _, w in ipairs(_windows) do
-		if w.shown then table.insert(vis, w.frame) end
+		if w.shown then table.insert(vis, w) end
 	end
-	local n = #vis
-	if n == 0 then return end
-	local sw = workspace.CurrentCamera.ViewportSize.X
-	local pos: {number} = {}
-	if n == 1 then
-		pos = { WIN_MAR }
-	elseif n == 2 then
-		pos = { WIN_MAR, sw - WIN_W - WIN_MAR }
-	else
-		local gap = math.max((sw - WIN_MAR * 2 - WIN_W * n) / (n - 1), WIN_MAR)
-		for i = 1, n do pos[i] = WIN_MAR + (i - 1) * (WIN_W + gap) end
-	end
-	for i, frame in ipairs(vis) do
-		local x = math.clamp(pos[i] or WIN_MAR, 0, sw - WIN_W)
-		twSlow(frame, { Position = UDim2.new(0, x, 0, WIN_Y) })
+	local avail = _screenWidth()
+	if avail <= 0 then return end   -- no screen size at all yet: the windows stay where they are until there is one
+	_layoutAvail = avail
+	local slots = _layoutWindows(#vis, avail, _WIN_LAYOUT)
+	for i, w in ipairs(vis) do
+		w.place(slots[i].x, slots[i].w)
 	end
 end
+
+-- The screen getting wider or narrower (rotating the phone, resizing the game) places the windows again.
+-- A change of height alone does not: each window refits itself for that.
+_gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	if _screenWidth() ~= _layoutAvail then _reposition() end
+end)
 
 -- ============================================================
 -- CONFIG LIST  (state for the list dropdown with rename / delete / refresh)
@@ -1133,9 +1172,11 @@ end
 local _WIN_FIT = { titleH = T.TITLE_H, pad = 8, margin = WIN_Y, minH = 70, maxH = 380 }
 
 function Lib:CreateWindow(title: string, titleIcon: string?)
-	local winData: {[string]: any} = { shown = false }
+	-- w: the width it has at the moment; top: where its top edge is (or is sliding to), for how tall it can be
+	local winData: {[string]: any} = { shown = false, w = WIN_W, top = WIN_Y }
 	table.insert(_windows, winData)
 
+	_zTop += 1   -- a newer window is in front of the older ones
 	local frame: Frame = Instance.new("Frame")
 	frame.Size             = UDim2.new(0, WIN_W, 0, 100)
 	frame.Position         = UDim2.new(0, WIN_MAR, 0, WIN_Y)
@@ -1143,7 +1184,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	frame.ClipsDescendants = true
 	frame.Active           = true
 	frame.Visible          = false
-	frame.ZIndex           = 10
+	frame.ZIndex           = _zTop
 	frame.Parent           = _gui
 	_corner(frame, 8)
 	_stroke(frame)
@@ -1281,12 +1322,20 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	-- as tall as the content, but never off the bottom of the screen (the content scrolls inside)
 	local function fitHeight(): number
 		local screen = _gui.AbsoluteSize
-		return _fitWindowHeight(layout.AbsoluteContentSize.Y, frame.Position.Y.Offset, screen and screen.Y or 0, _WIN_FIT)
+		return _fitWindowHeight(layout.AbsoluteContentSize.Y, winData.top, screen and screen.Y or 0, _WIN_FIT)
 	end
 	local function refit()
 		if not collapsed then
-			frame.Size = UDim2.new(0, WIN_W, 0, fitHeight())
+			frame.Size = UDim2.new(0, winData.w, 0, fitHeight())
 		end
+	end
+	-- Where _reposition puts this window: the left edge and width it is given, back at the top, and as tall as it
+	-- should be there. The size is set at once and only the slide is a tween: a tween on Size would end on the
+	-- height from the moment it started, and cut off the rows added since.
+	function winData.place(x: number, w: number)
+		winData.w, winData.top = w, WIN_Y
+		frame.Size = UDim2.new(0, w, 0, collapsed and T.TITLE_H or fitHeight())
+		twSlow(frame, { Position = UDim2.new(0, x, 0, WIN_Y) })
 	end
 	local function updateCanvas()
 		task.defer(function()
@@ -1302,10 +1351,10 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		collapsed = not collapsed
 		if collapsed then
 			colImage.Image = _icon("plus") or ""
-			twMed(frame, { Size = UDim2.new(0, WIN_W, 0, T.TITLE_H) })
+			twMed(frame, { Size = UDim2.new(0, winData.w, 0, T.TITLE_H) })
 		else
 			colImage.Image = _icon("minus") or ""
-			twMed(frame, { Size = UDim2.new(0, WIN_W, 0, fitHeight()) })
+			twMed(frame, { Size = UDim2.new(0, winData.w, 0, fitHeight()) })
 		end
 	end)
 
@@ -1313,10 +1362,25 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	local dragStart = Vector3.zero
 	local startPos  = UDim2.new()
 
+	-- pressing a window (its title or anywhere else on it) brings it in front of the others
+	local function bringToFront()
+		if frame.ZIndex == _zTop then return end
+		_zTop += 1
+		frame.ZIndex = _zTop
+	end
+	frame.InputBegan:Connect(function(i: InputObject)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch
+		then
+			bringToFront()
+		end
+	end)
+
 	titleBar.InputBegan:Connect(function(i: InputObject)
 		if i.UserInputType == Enum.UserInputType.MouseButton1
 			or i.UserInputType == Enum.UserInputType.Touch
 		then
+			bringToFront()
 			dragging  = true
 			dragStart = i.Position
 			startPos  = frame.Position
@@ -1338,6 +1402,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			local newX = startPos.X.Offset + delta.X
 			local newY = startPos.Y.Offset + delta.Y
 			frame.Position = UDim2.new(0, newX, 0, newY)
+			winData.top = newY
 			refit()   -- a window dragged lower has less room
 		end
 	end)
@@ -1362,6 +1427,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	end
 	function Win:SetPosition(x: number, y: number)
 		frame.Position = UDim2.new(0, x, 0, y)
+		winData.top = y
 		refit()
 	end
 
