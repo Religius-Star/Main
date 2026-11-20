@@ -104,7 +104,12 @@ Config:Register("activateKey", keybind,       Enum.KeyCode.RightControl)
 
 -- THEME: a dropdown that switches the colors of every window. Registered in the config, the chosen
 -- theme is saved and loaded with it. From code: Library:SetTheme("Ocean"); Library:Themes() lists them
--- (Crimson, Ocean, Emerald, Violet, Sunset, Rose). Your own theme:
+-- (Crimson, Ocean, Emerald, Violet, Sunset, Rose, Colorful, Rainbow).
+--   Colorful tints the whole window (indigo surfaces, pink accent).
+--   Rainbow is the one that moves: while it is picked, the accent goes round the colors. One trip takes 12
+--   seconds; Library:SetRainbowSpeed(30) makes it 30 (anything from 2 to 120), Library:GetRainbowSpeed()
+--   says what it is. Picking another theme stops it.
+-- Your own theme:
 --   Library:AddTheme("Teal", { ACCENT = Color3.fromRGB(13, 148, 136), ACCENT_DIM = Color3.fromRGB(8, 66, 60) })
 -- Colors you leave out are Crimson's, and every color has to be different. Pick an ACCENT that the light
 -- text stays readable on (not a pale one). Call AddTheme BEFORE the picker is made: the picker lists the
@@ -221,6 +226,26 @@ ConfigNoIcon:CreateManager(WindowNoIcon, { icons = false })
 
 
 -- ============================================================
--- START BOTH WINDOWS
+-- SEARCH WINDOW
 -- ============================================================
+-- A window with a search box. Type a word and it lists every button, toggle, slider, dropdown, input, keybind,
+-- folder and window that has it in its name, each with where it is ("Window › Folder"), best match first.
+-- Tapping a result jumps to it: its window comes to the front (and opens if it was collapsed), its folder opens,
+-- the list scrolls to the row and the row flashes. It does not press anything.
+-- It finds what is made before and after this line. There is one search window: calling CreateSearch again gives
+-- the same one (until it is closed). Everything is optional: title, icon, and the hint inside the box:
+--   Library:CreateSearch("Find", "search", "Type a name...")
+-- The same box also works inside any window of yours: WindowNoIcon:SearchBox("Find...")
+Library:CreateSearch()
+
+
+-- ============================================================
+-- START THE WINDOWS
+-- ============================================================
+-- Start places the windows by itself, you never give a position. They sit side by side, spread over the
+-- screen. When the screen is too narrow for all of them at full width (a phone), they all get narrower, down
+-- to 160 px. With more windows than fit even then, they stack like a staircase: every window shows its left
+-- part, and pressing a window (its title is the sure place) brings it to the front.
+-- The layout runs again when a window is created or closed and when the screen width changes (turning the
+-- phone). A window you moved by hand goes back to its place then.
 Library:Start()
