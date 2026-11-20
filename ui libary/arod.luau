@@ -4,6 +4,7 @@ local TweenService: TweenService = game:GetService("TweenService")
 local UIS: UserInputService      = game:GetService("UserInputService")
 local Players: Players           = game:GetService("Players")
 local RunService: RunService     = game:GetService("RunService")
+local TextService: TextService   = game:GetService("TextService")
 local player: Player             = Players.LocalPlayer
 
 local existingGui = player:WaitForChild("PlayerGui"):FindFirstChild("455HubGui") or gethui():FindFirstChild("455HubGui")
@@ -651,13 +652,90 @@ local function _newListModel(handlers)
 end
 -- #endregion listmodel
 
+-- ============================================================
+-- TEXT FITTING  (a name fits the place it is put in: one size, a long name wraps and its row grows)
+-- ============================================================
+-- #region textfit
+-- Plain Lua on purpose (no type annotations) so it can be tested outside Roblox.
+--   text    : what is written
+--   width   : the room for it, in pixels
+--   steps   : the sizes to try, best first, each { size, lines } (a step lets the text take that many lines)
+--   measure : measure(text, size, width) = how high the text is at that size when it wraps at that width
+-- Gives size, height (of the text as it is drawn), cut (the end does not fit and is cut off) and lines (the step's).
+-- The first step the text fits in wins; when none fits, the last one is used and the end is cut.
+local function _fitText(text, width, steps, measure)
+	width = math.max(width, 10)
+	local last = #steps
+	for i, step in ipairs(steps) do
+		local line = measure("Ag", step.size, 10000)   -- the height of one line at this size
+		local most = line * step.lines
+		local h = text == "" and line or measure(text, step.size, width)
+		if h <= most + 0.5 or i == last then
+			return step.size, math.min(h, most), h > most + 0.5, step.lines
+		end
+	end
+end
+
+-- the height of a row that holds a text that high: never less than minH, with pad around the text
+local function _rowHeight(textH, minH, pad)
+	return math.max(minH, math.ceil(textH + pad))
+end
+-- #endregion textfit
+
+-- The sizes of the text. A name in a row is always 12 and may take 4 lines; the others are smaller (and a title,
+-- which cannot grow, tries sizes on one line and then two smaller lines).
+local _STEPS = {
+	row    = { { size = 12, lines = 4 } },     -- the name of a button, toggle, keybind, slider, text box, folder
+	note   = { { size = 11, lines = 4 } },     -- a Label: the dim line of information
+	header = { { size = 10, lines = 2 } },     -- a Section header
+	head   = { { size = 10, lines = 3 } },     -- the small name above the value of a dropdown
+	path   = { { size = 10, lines = 2 } },     -- where a search result is: "Window › Folder"
+	title  = { { size = 15, lines = 1 }, { size = 14, lines = 1 }, { size = 13, lines = 1 }, { size = 12, lines = 2 }, { size = 10, lines = 2 } },
+}
+local _FIT_SLACK  = 4    -- pixels left out of the room when measuring, so the real label never needs one line more
+local _ROW_PAD    = 12   -- space above and below the text in a row
+local _SCROLL_PAD = 5    -- the padding on each side of a window's rows: a row is the window's width minus twice this
+local _FOLDER_PAD = 4    -- the padding on the left of a folder's rows: they are this much narrower than the window's
+
+-- the height of a text (wrapped at that width): TextService measures it; without it, it is worked out from the letters
+local function _measureText(text: string, size: number, font: Enum.Font, width: number): number
+	local ok, v = pcall(function()
+		return TextService:GetTextSize(text, size, font, Vector2.new(width, 10000))
+	end)
+	if ok and v then return v.Y end
+	local perLine = math.max(1, math.floor(width / (size * 0.58)))
+	return math.max(1, math.ceil(#text / perLine)) * size * 1.2
+end
+
+-- Fit a label to the room it has: its size, wrapping and cutting are set, and the height its text takes is given back.
+local function _fitLabel(lbl: TextLabel, width: number, steps: any): number
+	local font = lbl.Font
+	local size, h, _, lines = _fitText(lbl.Text, width - _FIT_SLACK, steps, function(text, s, w)
+		return _measureText(text, s, font, w)
+	end)
+	lbl.TextSize     = size
+	lbl.TextWrapped  = lines > 1
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	return h
+end
+
+-- A label that is one size on one line, with ... where it is too long (values, options, config names).
+-- #region fixedtext
+-- Plain Lua on purpose (no type annotations) so the list view can be tested on its own.
+local function _fixedText(lbl, size)
+	lbl.TextSize     = size
+	lbl.TextWrapped  = false
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+end
+-- #endregion fixedtext
+
 -- #region listview
 -- Draws a list model (_newListModel) as a dropdown: a header, rows and a status line.
 -- Plain Lua on purpose (no type annotations) so a fake GUI can drive it in tests.
 -- Window lists and folder lists differ only in size, so sizes come in as a table.
 local _LIST_DIMS = {
-	window = { head = 44, row = 28, ico = 14, headText = 10, selText = 13, rowText = 12, radius = 6, btn = 20 },
-	folder = { head = 40, row = 26, ico = 12, headText = 10, selText = 12, rowText = 11, radius = 5, btn = 18 },
+	window = { head = 44, row = 28, ico = 14, headText = 10, selText = 12, rowText = 12, radius = 6, btn = 20 },
+	folder = { head = 40, row = 26, ico = 12, headText = 10, selText = 12, rowText = 12, radius = 5, btn = 18 },
 }
 
 local _LIST_RED = Color3.fromRGB(255, 80, 80)   -- same red the multi-select uses for "max reached"
@@ -700,11 +778,10 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 	titleLbl.Text                   = headerText or "Config list"
 	titleLbl.TextColor3             = T.TEXT_DIM
 	titleLbl.Font                   = Enum.Font.Gotham
-	titleLbl.TextScaled             = true
 	titleLbl.TextXAlignment         = Enum.TextXAlignment.Left
 	titleLbl.ZIndex                 = head.ZIndex + 1
 	titleLbl.Parent                 = head
-	Instance.new("UITextSizeConstraint", titleLbl).MaxTextSize = dims.headText
+	_fixedText(titleLbl, dims.headText)
 
 	local valueLbl = Instance.new("TextLabel")
 	valueLbl.Name                   = "Value"
@@ -714,11 +791,10 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 	valueLbl.Text                   = ""
 	valueLbl.TextColor3             = T.TEXT
 	valueLbl.Font                   = Enum.Font.GothamBold
-	valueLbl.TextScaled             = true
 	valueLbl.TextXAlignment         = Enum.TextXAlignment.Left
 	valueLbl.ZIndex                 = head.ZIndex + 1
 	valueLbl.Parent                 = head
-	Instance.new("UITextSizeConstraint", valueLbl).MaxTextSize = dims.selText
+	_fixedText(valueLbl, dims.selText)
 
 	-- arrow: a chevron icon when icons loaded, a text glyph otherwise
 	local chevDown, chevUp = _icon("chevron-down"), _icon("chevron-up")
@@ -742,7 +818,9 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 		arrow.TextColor3             = T.ACCENT
 		arrow.Font                   = Enum.Font.GothamBold
 		arrow.TextScaled             = true
-		Instance.new("UITextSizeConstraint", arrow).MaxTextSize = 14
+		local arrowSc = Instance.new("UITextSizeConstraint", arrow)
+		arrowSc.MinTextSize = 8
+		arrowSc.MaxTextSize = 14
 	end
 	arrow.Name   = "Arrow"
 	arrow.ZIndex = head.ZIndex + 1
@@ -819,12 +897,11 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 		l.BackgroundTransparency = 1
 		l.Text                   = text
 		l.Font                   = bold and Enum.Font.GothamBold or Enum.Font.Gotham
-		l.TextScaled             = true
 		l.TextColor3             = T.TEXT
 		l.TextXAlignment         = Enum.TextXAlignment.Left
 		l.ZIndex                 = row.ZIndex + 2
 		l.Parent                 = row
-		Instance.new("UITextSizeConstraint", l).MaxTextSize = dims.rowText
+		_fixedText(l, dims.rowText)
 		return l
 	end
 
@@ -856,7 +933,9 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 			glyph.Font                   = Enum.Font.GothamBold
 			glyph.TextScaled             = true
 			glyph.Parent                 = b
-			Instance.new("UITextSizeConstraint", glyph).MaxTextSize = 11
+			local glyphSc = Instance.new("UITextSizeConstraint", glyph)
+			glyphSc.MinTextSize = 8
+			glyphSc.MaxTextSize = 11
 			prop = "TextColor3"
 		end
 		glyph.ZIndex = b.ZIndex + 1
@@ -1031,7 +1110,7 @@ local function _buildConfigList(parent, nextOrder, dims, headerText, iconName, i
 	function L:Refresh() model.refresh() end
 	function L:Status(text, kind) model.setStatus(text, kind) end   -- kind: "ok" or "error"
 	function L:Close() if open then setOpen(false) end end
-	return L
+	return L, head
 end
 -- #endregion listview
 
@@ -1134,7 +1213,7 @@ local function _buildInputRow(parent: Instance, nextOrder: () -> number, dims: a
 	function IR:Get(): string return tb.Text end
 	function IR:Set(v: string) tb.Text = v or "" end
 	function IR:Clear() tb.Text = "" end
-	return IR
+	return IR, row
 end
 
 -- two buttons of equal width side by side
@@ -1148,7 +1227,7 @@ local function _buildButtonRow(parent: Instance, nextOrder: () -> number, dims: 
 	local half = _ROW_GAP / 2
 	local left  = _rowButton(row, "Left",  UDim2.new(0, 0, 0, 0),      UDim2.new(0.5, -half, 1, 0), leftText,  dims, leftCallback)
 	local right = _rowButton(row, "Right", UDim2.new(0.5, half, 0, 0), UDim2.new(0.5, -half, 1, 0), rightText, dims, rightCallback)
-	return { Left = left, Right = right }
+	return { Left = left, Right = right }, row
 end
 
 -- ============================================================
@@ -1171,10 +1250,181 @@ end
 -- #endregion winfit
 local _WIN_FIT = { titleH = T.TITLE_H, pad = 8, margin = WIN_Y, minH = 70, maxH = 380 }
 
-function Lib:CreateWindow(title: string, titleIcon: string?)
-	-- w: the width it has at the moment; top: where its top edge is (or is sliding to), for how tall it can be
-	local winData: {[string]: any} = { shown = false, w = WIN_W, top = WIN_Y }
+-- ============================================================
+-- SEARCH  (finding a window, a folder or a control by its name, from a search window)
+-- ============================================================
+-- #region search
+-- Plain Lua on purpose (no type annotations) so it can be tested outside Roblox.
+
+-- The items (each { name = "Fly speed", more = "Movement > Fly" }) that every word of the query is found in, best first.
+-- A word is found in the name or, less well, in `more`. Points per word: 0 at the start of the name, 1 at the start of a
+-- later word, 2 inside a word, 3 only in `more`; the points of the words add up (fewer is better), and a name that is
+-- exactly the query comes before all of them. What matches equally keeps the order it came in. limit: how many to give.
+local function _searchFilter(query, items, limit)
+	local words = {}
+	for w in string.gmatch(string.lower(tostring(query or "")), "%S+") do words[#words + 1] = w end
+	if #words == 0 then return {} end
+	local whole = table.concat(words, " ")
+	local scored = {}
+	for i, it in ipairs(items) do
+		local name = string.lower(tostring(it.name or ""))
+		local more = string.lower(tostring(it.more or ""))
+		local total = 0
+		for _, w in ipairs(words) do
+			local best
+			local from = 1
+			while true do
+				local pos = string.find(name, w, from, true)
+				if not pos then break end
+				local s = 2
+				if pos == 1 then
+					s = 0
+				elseif not string.find(string.sub(name, pos - 1, pos - 1), "[%w\128-\255]") then
+					s = 1
+				end
+				if not best or s < best then best = s end
+				if best == 0 then break end
+				from = pos + 1
+			end
+			if not best then
+				if not string.find(more, w, 1, true) then total = nil; break end
+				best = 3
+			end
+			total = total + best
+		end
+		if total then
+			if name == whole then total = -1 end
+			scored[#scored + 1] = { item = it, score = total, order = i }
+		end
+	end
+	table.sort(scored, function(a, b)
+		if a.score ~= b.score then return a.score < b.score end
+		return a.order < b.order
+	end)
+	local out = {}
+	for i, s in ipairs(scored) do
+		if limit and i > limit then break end
+		out[i] = s.item
+	end
+	return out
+end
+
+-- Where a scrolling list has to be scrolled to (its CanvasPosition.Y) for a row to be seen: where it is already when the
+-- row is in view with the margin to spare, else the top of the row (less the margin) at the top of the view. Never past
+-- either end. rowTop is measured from the top of the list's content.
+local function _scrollTarget(rowTop, rowH, viewTop, viewH, canvasH, margin)
+	local maxTop = canvasH - viewH   -- (below 0 for a short list: the results below are clamped to 0)
+	if rowTop - margin >= viewTop and rowTop + rowH + margin <= viewTop + viewH then
+		return math.max(0, math.min(viewTop, maxTop))
+	end
+	return math.max(0, math.min(rowTop - margin, maxTop))
+end
+-- #endregion search
+
+-- ============================================================
+-- SEARCH WINDOW  (what a search box lists, and the jump to a result)
+-- ============================================================
+local _SEARCH_LIMIT = 30         -- results listed at most; a note says how many more there are
+local _SEARCH_SEP   = " › "     -- between a window and a folder, when a result says where it is
+local _searchViews: {any} = {}  -- the search boxes that are open: each has changed(), which lists again
+local _searchWin: any     = nil -- the window Lib:CreateSearch made, while it is open
+
+-- Something was added, renamed or closed: every open search box lists again (once, however many changes come together).
+local function _searchChanged()
+	for _, v in ipairs(_searchViews) do v.changed() end
+end
+
+-- Everything that can be found, in the order of the windows and then of what was made in them. A window that hides
+-- itself (the search window) is not in it. `path` is what a result shows as where it is; `more` is what the words of
+-- a search are also looked for in (that, and other words the thing can be found by).
+local function _searchItems()
+	local items = {}
+	for _, w in ipairs(_windows) do
+		if not w.hidden then
+			items[#items + 1] = { name = w.title, path = "Window", more = "Window", win = w, entry = w.entry }
+			for _, e in ipairs(w.items) do
+				local path = e.folder and (w.title .. _SEARCH_SEP .. e.folder.name) or w.title
+				items[#items + 1] = {
+					name = e.name, path = path, more = e.extra and (path .. " " .. e.extra) or path, win = w, entry = e,
+				}
+			end
+		end
+	end
+	return items
+end
+
+-- A row blinks in the accent color twice and ends in the color it has at rest (a palette key, or a function that gives
+-- one). The key is looked up when the blink ends, so a theme that changed on the way ends it in the new colors; a newer
+-- blink of the same row stops an older one.
+local _flashing = setmetatable({}, { __mode = "k" })
+local function _flash(obj: GuiObject, rest: any)
+	local id = (_flashing[obj] or 0) + 1
+	_flashing[obj] = id
+	local function paint(atRest: boolean)
+		if _flashing[obj] ~= id then return end
+		local goal = T.ACCENT
+		if atRest then
+			local key = rest
+			if type(rest) == "function" then key = rest() end
+			goal = T[key] or T.SURFACE
+		end
+		twFast(obj, { BackgroundColor3 = goal })
+	end
+	paint(false)
+	task.delay(0.25, function() paint(true) end)
+	task.delay(0.4,  function() paint(false) end)
+	task.delay(0.7,  function() paint(true) end)
+end
+
+-- Scrolls a window's list so a row can be seen, with a little room around it. Without the sizes Roblox works out
+-- (a window that is not shown yet) the list stays where it is.
+local function _scrollToRow(scroll: ScrollingFrame, row: GuiObject)
+	local sp, ss, rp, rs = scroll.AbsolutePosition, scroll.AbsoluteSize, row.AbsolutePosition, row.AbsoluteSize
+	if not (sp and ss and rp and rs) then return end
+	local viewTop = scroll.CanvasPosition.Y
+	local y = _scrollTarget(rp.Y - sp.Y + viewTop, rs.Y, viewTop, ss.Y, scroll.CanvasSize.Y.Offset, 6)
+	if y ~= viewTop then twMed(scroll, { CanvasPosition = Vector2.new(0, y) }) end
+end
+
+-- Go to a result: its window comes to the front and opens if it was collapsed, the folder it is in opens, the list
+-- scrolls to it and it flashes. Nothing is pressed. A window or folder that has to open is given a moment to do it
+-- before the list scrolls (the rows have not moved to where they will be until then).
+local function _searchJump(w: any, e: any)
+	if w.closed then return end
+	w.front()
+	local opening = false
+	if w.isCollapsed() then w.expand(); opening = true end
+	if e.folder and not e.folder.isOpen() then e.folder.open(); opening = true end
+	local function arrive()
+		if w.closed then return end
+		if not e.window then _scrollToRow(w.scroll, e.row) end
+		_flash(e.glow or e.row, e.rest)
+	end
+	if opening then task.delay(0.3, arrive) else arrive() end
+end
+
+function Lib:CreateWindow(title: string, titleIcon: string?, _opts: any?)
+	-- w: the width it has at the moment; top: where its top edge is (or is sliding to), for how tall it can be;
+	-- fits: what has to fit its text again when the width changes (see track);
+	-- title, items: what the search knows of it (see findable), hidden: it is not listed by the search;
+	-- closers: what lets go when it is closed. _opts is for the library itself: hidden, and onClose(), which runs
+	-- when the window has been closed.
+	local winData: {[string]: any} = {
+		shown = false, w = WIN_W, top = WIN_Y, fits = {}, closers = {}, closed = false,
+		title = title or "Window", items = {}, hidden = _opts ~= nil and _opts.hidden == true,
+	}
 	table.insert(_windows, winData)
+
+	-- Everything whose text depends on the width of the window (the rows, the title) adds a fit(w) here: it runs at
+	-- once, and again each time the window is given another width.
+	local function track(fit: (number) -> ())
+		table.insert(winData.fits, fit)
+		fit(winData.w)
+	end
+	-- a row is as wide as the window minus the padding of its scroll area
+	local function rowWidth(w: number): number
+		return w - _SCROLL_PAD * 2
+	end
 
 	_zTop += 1   -- a newer window is in front of the older ones
 	local frame: Frame = Instance.new("Frame")
@@ -1192,6 +1442,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	winData.frame = frame
 
 	local titleBar: Frame = Instance.new("Frame")
+	titleBar.Name             = "TitleBar"
 	titleBar.Size             = UDim2.new(1, 0, 0, T.TITLE_H)
 	titleBar.BackgroundColor3 = T.BG
 	titleBar.BorderSizePixel  = 0
@@ -1199,6 +1450,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	titleBar.Active           = true
 	titleBar.Parent           = frame
 	_accentLine(titleBar)
+	-- how the search jumps to this window: its title bar flashes (a window is not scrolled to)
+	winData.entry = { window = true, row = titleBar, rest = "BG" }
 
 	local iconId = _icon(titleIcon)
 	local titleTextX = 10
@@ -1215,14 +1468,15 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	titleLbl.BackgroundTransparency = 1
 	titleLbl.Text             = string.upper(title or "Window")
 	titleLbl.Font             = Enum.Font.LuckiestGuy
-	titleLbl.TextScaled       = true
 	titleLbl.TextColor3       = T.TEXT
 	titleLbl.TextXAlignment   = Enum.TextXAlignment.Left
 	titleLbl.ZIndex           = 12
 	titleLbl.Parent           = titleBar
-	local tsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", titleLbl)
-	tsc.MinTextSize = 8
-	tsc.MaxTextSize = 15
+	-- the title cannot make its bar taller: it takes the biggest size that fits on one line, then two smaller lines
+	local function fitTitle(w: number)
+		_fitLabel(titleLbl, w - (titleTextX + 64), _STEPS.title)
+	end
+	track(fitTitle)
 
 	local closeBtn: TextButton = Instance.new("TextButton")
 	closeBtn.Size               = UDim2.new(0, 24, 0, 24)
@@ -1264,6 +1518,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	end)
 	closeBtn.MouseButton1Click:Connect(function()
 		if winData.screenConn then winData.screenConn:Disconnect() end
+		winData.closed = true
+		for _, fn in ipairs(winData.closers) do pcall(fn) end   -- a search box in it stops listening
 		frame:Destroy()
 		for i, w in ipairs(_windows) do
 			if w == winData then
@@ -1272,6 +1528,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			end
 		end
 		_reposition()
+		_searchChanged()   -- what it held cannot be found any more
+		if _opts and _opts.onClose then pcall(_opts.onClose) end
 	end)
 
 	local colBtn: TextButton = Instance.new("TextButton")
@@ -1305,6 +1563,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	scroll.ScrollBarImageColor3   = T.ACCENT
 	scroll.CanvasSize             = UDim2.new(0, 0, 0, 0)
 	scroll.Parent                 = frame
+	winData.scroll                = scroll
 
 	local layout: UIListLayout = Instance.new("UIListLayout")
 	layout.Padding   = UDim.new(0, 4)
@@ -1314,8 +1573,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	local pad: UIPadding = Instance.new("UIPadding")
 	pad.PaddingTop    = UDim.new(0, 4)
 	pad.PaddingBottom = UDim.new(0, 4)
-	pad.PaddingLeft   = UDim.new(0, 5)
-	pad.PaddingRight  = UDim.new(0, 5)
+	pad.PaddingLeft   = UDim.new(0, _SCROLL_PAD)
+	pad.PaddingRight  = UDim.new(0, _SCROLL_PAD)
 	pad.Parent        = scroll
 
 	local collapsed: boolean = false
@@ -1333,7 +1592,11 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	-- should be there. The size is set at once and only the slide is a tween: a tween on Size would end on the
 	-- height from the moment it started, and cut off the rows added since.
 	function winData.place(x: number, w: number)
+		local widthChanged = w ~= winData.w
 		winData.w, winData.top = w, WIN_Y
+		if widthChanged then
+			for _, fit in ipairs(winData.fits) do fit(w) end   -- the text has another width to fit in
+		end
 		frame.Size = UDim2.new(0, w, 0, collapsed and T.TITLE_H or fitHeight())
 		twSlow(frame, { Position = UDim2.new(0, x, 0, WIN_Y) })
 	end
@@ -1347,8 +1610,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	-- the screen changing size (rotating the phone, resizing the game) refits the window
 	winData.screenConn = _gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(refit)
 
-	colBtn.MouseButton1Click:Connect(function()
-		collapsed = not collapsed
+	local function setCollapsed(value: boolean)
+		collapsed = value
 		if collapsed then
 			colImage.Image = _icon("plus") or ""
 			twMed(frame, { Size = UDim2.new(0, winData.w, 0, T.TITLE_H) })
@@ -1356,7 +1619,10 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			colImage.Image = _icon("minus") or ""
 			twMed(frame, { Size = UDim2.new(0, winData.w, 0, fitHeight()) })
 		end
-	end)
+	end
+	colBtn.MouseButton1Click:Connect(function() setCollapsed(not collapsed) end)
+	winData.isCollapsed = function() return collapsed end
+	winData.expand      = function() setCollapsed(false) end
 
 	local dragging  = false
 	local dragStart = Vector3.zero
@@ -1368,6 +1634,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		_zTop += 1
 		frame.ZIndex = _zTop
 	end
+	winData.front = bringToFront
 	frame.InputBegan:Connect(function(i: InputObject)
 		if i.UserInputType == Enum.UserInputType.MouseButton1
 			or i.UserInputType == Enum.UserInputType.Touch
@@ -1422,8 +1689,21 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	local _order = 0
 	local function nxt() _order += 1; return _order end
 
+	-- A control tells the search about itself: its name, the row to scroll to, the palette key that row has at rest (or a
+	-- function that gives it: the tab of a folder changes with the folder being open), the folder it is in, other words it
+	-- can be found by, and what flashes when that is not the row itself (the button of a row of two controls).
+	local function findable(name: string?, row: any, rest: any, folder: any?, extra: string?, glow: any?)
+		table.insert(winData.items, {
+			name = tostring(name or ""), row = row, rest = rest or "SURFACE", folder = folder, extra = extra, glow = glow,
+		})
+		_searchChanged()
+	end
+
 	function Win:SetTitle(text: string, icon: string?)
-		titleLbl.Text = string.upper(text or "Window")
+		winData.title = text or "Window"
+		titleLbl.Text = string.upper(winData.title)
+		fitTitle(winData.w)
+		_searchChanged()   -- it is listed by its new name, and what it holds says it is in it
 	end
 	function Win:SetPosition(x: number, y: number)
 		frame.Position = UDim2.new(0, x, 0, y)
@@ -1437,16 +1717,18 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		lbl.BackgroundTransparency = 1
 		lbl.Text                  = text or "Label"
 		lbl.Font                  = Enum.Font.GothamMedium
-		lbl.TextScaled            = true
 		lbl.TextColor3            = T.TEXT_DIM
 		lbl.TextXAlignment        = Enum.TextXAlignment.Center
 		lbl.LayoutOrder           = nxt()
 		lbl.Parent                = scroll
-		local sc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-		sc.MaxTextSize = 12
+		local function fit(w: number)
+			local th = _fitLabel(lbl, rowWidth(w), _STEPS.note)
+			lbl.Size = UDim2.new(1, 0, 0, _rowHeight(th, 22, 6))
+		end
+		track(fit)
 		updateCanvas()
 		local L = {}
-		function L:Set(v: string) lbl.Text = v or "" end
+		function L:Set(v: string) lbl.Text = v or ""; fit(winData.w) end
 		return L
 	end
 
@@ -1474,12 +1756,13 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		sLbl.Text                  = string.upper(text or "")
 		sLbl.TextColor3            = T.ACCENT
 		sLbl.Font                  = Enum.Font.GothamBlack
-		sLbl.TextScaled            = true
 		sLbl.TextXAlignment        = Enum.TextXAlignment.Left
 		sLbl.Parent                = sec
-		local sc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", sLbl)
-		sc2.MinTextSize = 7
-		sc2.MaxTextSize = 10
+		local function fit(w: number)
+			local th = _fitLabel(sLbl, rowWidth(w) - 16, _STEPS.header)
+			sec.Size = UDim2.new(1, 0, 0, _rowHeight(th, 24, 10))
+		end
+		track(fit)
 
 		updateCanvas()
 	end
@@ -1514,14 +1797,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		lbl.BackgroundTransparency = 1
 		lbl.Text                  = text or "Button"
 		lbl.Font                  = Enum.Font.GothamBold
-		lbl.TextScaled            = true
 		lbl.TextColor3            = T.TEXT
 		lbl.TextXAlignment        = Enum.TextXAlignment.Left
 		lbl.ZIndex                = btn.ZIndex + 1
 		lbl.Parent                = lblFrame
-		local bsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-		bsc.MinTextSize = 8
-		bsc.MaxTextSize = 13
+		-- the name keeps its size and wraps; the row is as tall as the lines need
+		local function fit(w: number)
+			local th = _fitLabel(lbl, rowWidth(w) - (textOffsetL + 24), _STEPS.row)
+			btn.Size = UDim2.new(1, 0, 0, _rowHeight(th, 34, _ROW_PAD))
+		end
+		track(fit)
 
 		local arr: TextLabel = Instance.new("TextLabel")
 		arr.Size               = UDim2.new(0, 16, 1, 0)
@@ -1548,6 +1833,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			if callback then pcall(callback) end
 		end)
 
+		findable(text or "Button", btn)
 		updateCanvas()
 		return btn
 	end
@@ -1584,14 +1870,15 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		lbl.BackgroundTransparency = 1
 		lbl.Text                  = text or "Toggle"
 		lbl.Font                  = Enum.Font.GothamBold
-		lbl.TextScaled            = true
 		lbl.TextColor3            = T.TEXT
 		lbl.TextXAlignment        = Enum.TextXAlignment.Left
 		lbl.ZIndex                = row.ZIndex + 1
 		lbl.Parent                = lblFrame
-		local tsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-		tsc2.MinTextSize = 8
-		tsc2.MaxTextSize = 13
+		local function fit(w: number)
+			local th = _fitLabel(lbl, rowWidth(w) - (textOffsetL + 48), _STEPS.row)
+			row.Size = UDim2.new(1, 0, 0, _rowHeight(th, 34, _ROW_PAD))
+		end
+		track(fit)
 
 		local pill: Frame = Instance.new("Frame")
 		pill.Size             = UDim2.new(0, 32, 0, 18)
@@ -1624,6 +1911,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			if callback then pcall(callback, state) end
 		end)
 
+		findable(text or "Toggle", row)
 		updateCanvas()
 		local Tv = {}
 		function Tv:Set(v: boolean) state = v; applyState() end
@@ -1643,7 +1931,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		_style(cont)
 
 		local lblFrame: Frame = Instance.new("Frame")
-		lblFrame.Size                  = UDim2.new(0.6, -8, 0, 20)
+		lblFrame.Size                  = UDim2.new(1, -60, 0, 20)
 		lblFrame.Position              = UDim2.new(0, 10, 0, 5)
 		lblFrame.BackgroundTransparency = 1
 		lblFrame.Parent                = cont
@@ -1653,13 +1941,9 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		tLbl.BackgroundTransparency = 1
 		tLbl.Text               = text or "Slider"
 		tLbl.Font               = Enum.Font.GothamBold
-		tLbl.TextScaled         = true
 		tLbl.TextColor3         = T.TEXT
 		tLbl.TextXAlignment     = Enum.TextXAlignment.Left
 		tLbl.Parent             = lblFrame
-		local slsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", tLbl)
-		slsc.MinTextSize = 8
-		slsc.MaxTextSize = 13
 
 		local numBox: Frame = Instance.new("Frame")
 		numBox.Size             = UDim2.new(0, 36, 0, 20)
@@ -1683,7 +1967,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		valTxt.TextYAlignment     = Enum.TextYAlignment.Center
 		valTxt.Parent             = numBox
 		local vtsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", valTxt)
-		vtsc.MinTextSize = 7
+		vtsc.MinTextSize = 8
 		vtsc.MaxTextSize = 12
 
 		local bar: Frame = Instance.new("Frame")
@@ -1692,6 +1976,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		bar.BackgroundColor3 = T.SURFACE2
 		bar.Parent           = cont
 		_corner(bar, 3)
+
+		-- the title wraps and keeps its size: the room for it grows, and the bar and the row move down with it
+		local function fit(w: number)
+			local th = _fitLabel(tLbl, rowWidth(w) - 60, _STEPS.row)
+			local h = _rowHeight(th, 20, 2)
+			lblFrame.Size = UDim2.new(1, -60, 0, h)
+			bar.Position  = UDim2.new(0, 9, 0, 22 + h)
+			cont.Size     = UDim2.new(1, 0, 0, 40 + h)
+		end
+		track(fit)
 
 		local ip = (val - min) / (max - min)
 		local fill: Frame = Instance.new("Frame")
@@ -1748,6 +2042,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			end
 		end)
 
+		findable(text or "Slider", cont)
 		updateCanvas()
 		local S = {}
 		function S:Set(v: number)
@@ -1827,7 +2122,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			badge.Parent             = dropBtn
 			_corner(badge, 4)
 			local bsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", badge)
-			bsc.MinTextSize = 6
+			bsc.MinTextSize = 8
 			bsc.MaxTextSize = 9
 			badgeLbl = badge
 		end
@@ -1839,12 +2134,9 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		headLbl.Text               = headerText or "Dropdown"
 		headLbl.TextColor3         = T.TEXT_DIM
 		headLbl.Font               = Enum.Font.Gotham
-		headLbl.TextScaled         = true
 		headLbl.TextXAlignment     = Enum.TextXAlignment.Left
 		headLbl.ZIndex             = dropBtn.ZIndex + 1
 		headLbl.Parent             = dropBtn
-		local hdsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", headLbl)
-		hdsc.MaxTextSize = 10
 
 		local selLbl: TextLabel = Instance.new("TextLabel")
 		selLbl.Name               = "DropValue"
@@ -1854,12 +2146,21 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		selLbl.Text               = "Select..."
 		selLbl.TextColor3         = T.TEXT
 		selLbl.Font               = Enum.Font.GothamBold
-		selLbl.TextScaled         = true
 		selLbl.TextXAlignment     = Enum.TextXAlignment.Left
 		selLbl.ZIndex             = dropBtn.ZIndex + 1
 		selLbl.Parent             = dropBtn
-		local sdsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", selLbl)
-		sdsc.MaxTextSize = 13
+		_fixedText(selLbl, 12)   -- the chosen value is one size on one line, cut with ... when too long
+
+		-- the name above the value wraps (up to 3 lines); the value, the button and the row move down to make room
+		local dropRoom = textOffsetL + (_multi and 34 or 24)
+		local function fit(w: number)
+			local th = _fitLabel(headLbl, rowWidth(w) - dropRoom, _STEPS.head)
+			local hh = math.max(14, math.ceil(th))
+			headLbl.Size    = UDim2.new(1, -dropRoom, 0, hh)
+			selLbl.Position = UDim2.new(0, textOffsetL, 0, 3 + hh)
+			dropBtn.Size    = UDim2.new(1, 0, 0, hh + 30)
+		end
+		track(fit)
 
 		local _chevDownId = _icon("chevron-down")
 		local _chevUpId   = _icon("chevron-up")
@@ -1892,6 +2193,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			lbl.ZIndex             = dropBtn.ZIndex + 1
 			lbl.Parent             = dropBtn
 			local adsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
+			adsc.MinTextSize = 8
 			adsc.MaxTextSize = 16
 			arrowLbl = lbl
 		end
@@ -1938,13 +2240,11 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			optLbl.BackgroundTransparency = 1
 			optLbl.Text               = v
 			optLbl.Font               = Enum.Font.GothamBold
-			optLbl.TextScaled         = true
 			optLbl.TextColor3         = T.TEXT
 			optLbl.TextXAlignment     = Enum.TextXAlignment.Left
 			optLbl.ZIndex             = opt.ZIndex + 1
 			optLbl.Parent             = opt
-			local odsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", optLbl)
-			odsc.MaxTextSize = 12
+			_fixedText(optLbl, 12)
 
 			-- multi: pill checkbox on right
 			local checkDot: Frame?
@@ -2033,6 +2333,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			task.delay(0.24, updateCanvas)
 		end)
 
+		findable(headerText or "Dropdown", dropBtn)
 		updateCanvas()
 		local D = {}
 		-- Get: single returns string, multi returns {string}
@@ -2088,7 +2389,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	-- handlers: onSelect(name), onRename(old, new) -> ok, nameOrError, onDelete(name) -> ok, error,
 	--           onRefresh() -> {names}, emptyText
 	function Win:ConfigList(headerText: string, items: {string}?, handlers: any, icon: string?)
-		local L = _buildConfigList(scroll, nxt, _LIST_DIMS.window, headerText, icon, items, handlers, updateCanvas)
+		local L, head = _buildConfigList(scroll, nxt, _LIST_DIMS.window, headerText, icon, items, handlers, updateCanvas)
+		findable(headerText or "Config list", head)
 		updateCanvas()
 		return L
 	end
@@ -2098,13 +2400,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 	--              Returns an object with Get(), Set(text), Clear().
 	--   ButtonRow: two buttons of equal width. Returns { Left = button, Right = button }.
 	function Win:InputRow(placeholder: string, buttonText: string, callback: ((string) -> ())?)
-		local IR = _buildInputRow(scroll, nxt, _ROW_DIMS.window, placeholder, buttonText, callback)
+		local IR, row = _buildInputRow(scroll, nxt, _ROW_DIMS.window, placeholder, buttonText, callback)
+		findable(buttonText, row, "SURFACE", nil, placeholder, IR.Button)   -- found by its button, and by what its box says
 		updateCanvas()
 		return IR
 	end
 
 	function Win:ButtonRow(leftText: string, leftCallback: (() -> ())?, rightText: string, rightCallback: (() -> ())?)
-		local BR = _buildButtonRow(scroll, nxt, _ROW_DIMS.window, leftText, leftCallback, rightText, rightCallback)
+		local BR, row = _buildButtonRow(scroll, nxt, _ROW_DIMS.window, leftText, leftCallback, rightText, rightCallback)
+		findable(leftText, row, "SURFACE", nil, nil, BR.Left)
+		findable(rightText, row, "SURFACE", nil, nil, BR.Right)
 		updateCanvas()
 		return BR
 	end
@@ -2134,14 +2439,10 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		headerLbl.BackgroundTransparency = 1
 		headerLbl.Text               = labelText or "Input"
 		headerLbl.Font               = Enum.Font.GothamBold
-		headerLbl.TextScaled         = true
 		headerLbl.TextColor3         = T.TEXT
 		headerLbl.TextXAlignment     = Enum.TextXAlignment.Left
 		headerLbl.ZIndex             = cont.ZIndex + 1
 		headerLbl.Parent             = cont
-		local htsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", headerLbl)
-		htsc.MinTextSize = 8
-		htsc.MaxTextSize = 12
 
 		local inputBg: Frame = Instance.new("Frame")
 		inputBg.Size             = UDim2.new(1, -16, 0, 22)
@@ -2151,6 +2452,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		inputBg.Parent           = cont
 		_corner(inputBg, 4)
 		_stroke(inputBg, T.BORDER, 1)
+
+		-- the name wraps and keeps its size: the box and the row move down to make room
+		local function fit(w: number)
+			local th = _fitLabel(headerLbl, rowWidth(w) - (textOffsetL + 8), _STEPS.row)
+			local hh = math.max(16, math.ceil(th))
+			headerLbl.Size   = UDim2.new(1, -(textOffsetL + 8), 0, hh)
+			inputBg.Position = UDim2.new(0, 8, 0, 10 + hh)
+			cont.Size        = UDim2.new(1, 0, 0, 38 + hh)
+		end
+		track(fit)
 
 		local clearBtn: TextButton = Instance.new("TextButton")
 		clearBtn.Size               = UDim2.new(0, 18, 0, 18)
@@ -2173,7 +2484,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			clearBtn.TextScaled = true
 			clearBtn.TextColor3 = T.TEXT_DIM
 			local csc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", clearBtn)
-			csc.MinTextSize = 7
+			csc.MinTextSize = 8
 			csc.MaxTextSize = 10
 		end
 
@@ -2220,6 +2531,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			if _cxImg then twFast(_cxImg, { ImageColor3 = T.TEXT_DIM }) else clearBtn.TextColor3 = T.TEXT_DIM end
 		end)
 
+		findable(labelText or "Input", cont)
 		updateCanvas()
 		local TB = {}
 		function TB:Get(): string return currentVal end
@@ -2260,14 +2572,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		lbl.BackgroundTransparency = 1
 		lbl.Text                  = labelText or "Keybind"
 		lbl.Font                  = Enum.Font.GothamBold
-		lbl.TextScaled            = true
 		lbl.TextColor3            = T.TEXT
 		lbl.TextXAlignment        = Enum.TextXAlignment.Left
 		lbl.ZIndex                = cont.ZIndex + 1
 		lbl.Parent                = lblFrame
-		local ksc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-		ksc.MinTextSize = 8
-		ksc.MaxTextSize = 12
+		-- the name keeps its size and wraps; the row is as tall as the lines need (the key button stays centered)
+		local function fit(w: number)
+			local th = _fitLabel(lbl, rowWidth(w) - (textOffsetL + 78), _STEPS.row)
+			cont.Size = UDim2.new(1, 0, 0, _rowHeight(th, 34, _ROW_PAD))
+		end
+		track(fit)
 
 		local keyBtn: TextButton = Instance.new("TextButton")
 		keyBtn.Size               = UDim2.new(0, 44, 0, 22)
@@ -2283,7 +2597,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		_corner(keyBtn, 4)
 		_stroke(keyBtn, T.BORDER, 1)
 		local kbsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", keyBtn)
-		kbsc.MinTextSize = 7
+		kbsc.MinTextSize = 8
 		kbsc.MaxTextSize = 10
 
 		local clrBtn: TextButton = Instance.new("TextButton")
@@ -2309,7 +2623,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			clrBtn.TextScaled = true
 			clrBtn.TextColor3 = T.TEXT_DIM
 			local csc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", clrBtn)
-			csc2.MinTextSize = 7
+			csc2.MinTextSize = 8
 			csc2.MaxTextSize = 10
 		end
 
@@ -2357,11 +2671,262 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			if _kxImg then twFast(_kxImg, { ImageColor3 = T.TEXT_DIM }) else clrBtn.TextColor3 = T.TEXT_DIM end
 		end)
 
+		findable(labelText or "Keybind", cont)
 		updateCanvas()
 		local K = {}
 		function K:Get(): Enum.KeyCode? return boundKey end
 		function K:Set(v: Enum.KeyCode?) boundKey = v; keyBtn.Text = v and v.Name or "NONE" end
 		return K
+	end
+
+	-- A search box: typing lists the windows, folders and controls (of every window but the search window) that have the
+	-- words in their name, each with where it is. Tapping a result jumps to it (see _searchJump); nothing is pressed.
+	-- Returns { Get(), Set(text), Clear() }. Library:CreateSearch makes a window of its own with one.
+	function Win:SearchBox(placeholder: string?)
+		local box: Frame = Instance.new("Frame")
+		box.Name             = "SearchBox"
+		box.Size             = UDim2.new(1, 0, 0, 34)
+		box.BackgroundColor3 = T.BG
+		box.LayoutOrder      = nxt()
+		box.Parent           = scroll
+		_corner(box, 6); _stroke(box, T.BORDER, 1)
+
+		local left = 10
+		local searchIconId = _icon("search")
+		if searchIconId then
+			local ico = _makeIcon(box, searchIconId, 14, T.ACCENT)
+			ico.Position = UDim2.new(0, 8, 0.5, -7)
+			ico.ZIndex   = box.ZIndex + 1
+			left         = 28
+		end
+
+		local input: TextBox = Instance.new("TextBox")
+		input.Name                   = "SearchInput"
+		input.Size                   = UDim2.new(1, -(left + 28), 1, -6)
+		input.Position               = UDim2.new(0, left, 0, 3)
+		input.BackgroundTransparency = 1
+		input.Text                   = ""
+		input.PlaceholderText        = placeholder or "Search..."
+		input.PlaceholderColor3      = T.TEXT_DIM
+		input.Font                   = Enum.Font.Gotham
+		input.TextScaled             = true
+		input.TextColor3             = T.TEXT
+		input.ClearTextOnFocus       = false
+		input.TextXAlignment         = Enum.TextXAlignment.Left
+		input.ZIndex                 = box.ZIndex + 1
+		input.Parent                 = box
+		local isc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", input)
+		isc.MinTextSize = 8
+		isc.MaxTextSize = 12
+
+		-- the cross that empties the box: only there while the box has something in it
+		local clear: TextButton = Instance.new("TextButton")
+		clear.Name                   = "SearchClear"
+		clear.Size                   = UDim2.new(0, 20, 0, 20)
+		clear.AnchorPoint            = Vector2.new(1, 0.5)
+		clear.Position               = UDim2.new(1, -4, 0.5, 0)
+		clear.BackgroundTransparency = 1
+		clear.Text                   = ""
+		clear.Visible                = false
+		clear.ZIndex                 = box.ZIndex + 2
+		clear.Parent                 = box
+		local clearIconId = _icon("x")
+		local clearImg: ImageLabel? = nil
+		if clearIconId then
+			clearImg = _makeIcon(clear, clearIconId, 10, T.TEXT_DIM)
+			clearImg.AnchorPoint = Vector2.new(0.5, 0.5)
+			clearImg.Position    = UDim2.new(0.5, 0, 0.5, 0)
+			clearImg.ZIndex      = clear.ZIndex + 1
+		else
+			clear.Text       = "✕"
+			clear.Font       = Enum.Font.GothamBold
+			clear.TextScaled = true
+			clear.TextColor3 = T.TEXT_DIM
+			local csc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", clear)
+			csc.MinTextSize = 8
+			csc.MaxTextSize = 10
+		end
+
+		input.Focused:Connect(function()
+			twFast(box, { BackgroundColor3 = T.SURFACE2 })
+			local s = box:FindFirstChildOfClass("UIStroke")
+			if s then s.Color = T.ACCENT end
+		end)
+		input.FocusLost:Connect(function()
+			twFast(box, { BackgroundColor3 = T.BG })
+			local s = box:FindFirstChildOfClass("UIStroke")
+			if s then s.Color = T.BORDER end
+		end)
+		clear.MouseEnter:Connect(function()
+			if clearImg then twFast(clearImg, { ImageColor3 = T.ACCENT }) else clear.TextColor3 = T.ACCENT end
+		end)
+		clear.MouseLeave:Connect(function()
+			if clearImg then twFast(clearImg, { ImageColor3 = T.TEXT_DIM }) else clear.TextColor3 = T.TEXT_DIM end
+		end)
+		clear.MouseButton1Click:Connect(function() input.Text = "" end)
+
+		-- the line under the box: what to do, that nothing was found, or how many more there are than are listed
+		local note: TextLabel = Instance.new("TextLabel")
+		note.Name                   = "SearchNote"
+		note.Size                   = UDim2.new(1, 0, 0, 22)
+		note.BackgroundTransparency = 1
+		note.Text                   = ""
+		note.Font                   = Enum.Font.GothamMedium
+		note.TextColor3             = T.TEXT_DIM
+		note.TextXAlignment         = Enum.TextXAlignment.Center
+		note.LayoutOrder            = nxt()
+		note.Parent                 = scroll
+
+		-- the results are rows of a list of their own, which is one row of the window's list
+		local results: Frame = Instance.new("Frame")
+		results.Name                   = "SearchResults"
+		results.Size                   = UDim2.new(1, 0, 0, 0)
+		results.BackgroundTransparency = 1
+		results.Visible                = false
+		results.LayoutOrder            = nxt()
+		results.Parent                 = scroll
+		local resultsLayout: UIListLayout = Instance.new("UIListLayout")
+		resultsLayout.Padding   = UDim.new(0, 4)
+		resultsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		resultsLayout.Parent    = results
+
+		local rows: {any} = {}   -- one { row, nameL, pathL } for each result listed
+
+		-- A result is as wide as a button. The name keeps its size and wraps (a few lines at most), the place it is in goes
+		-- under it in a smaller size, and the row is as tall as the two need.
+		local function fitRow(r: any, w: number)
+			local room = rowWidth(w) - 34
+			local nameH = math.ceil(_fitLabel(r.nameL, room, _STEPS.row))
+			local pathH = math.ceil(_fitLabel(r.pathL, room, _STEPS.path))
+			r.nameL.Size     = UDim2.new(1, -34, 0, nameH)
+			r.pathL.Position = UDim2.new(0, 10, 0, 7 + nameH)
+			r.pathL.Size     = UDim2.new(1, -34, 0, pathH)
+			r.row.Size       = UDim2.new(1, 0, 0, 5 + nameH + 2 + pathH + 5)
+		end
+		local function fitAll(w: number)
+			local th = _fitLabel(note, rowWidth(w), _STEPS.note)
+			note.Size = UDim2.new(1, 0, 0, _rowHeight(th, 22, 6))
+			local total = 0
+			for i, r in ipairs(rows) do
+				fitRow(r, w)
+				total += r.row.Size.Y.Offset + (i > 1 and 4 or 0)
+			end
+			results.Size = UDim2.new(1, 0, 0, total)
+		end
+		track(fitAll)
+
+		local function makeRow(i: number, item: any): any
+			local row: TextButton = Instance.new("TextButton")
+			row.Name             = "SearchResult"
+			row.Size             = UDim2.new(1, 0, 0, 34)
+			row.BackgroundColor3 = T.SURFACE
+			row.Text             = ""
+			row.LayoutOrder      = i
+			row.Parent           = results
+			_style(row)
+
+			local nameL: TextLabel = Instance.new("TextLabel")
+			nameL.Name                   = "ResultName"
+			nameL.Position               = UDim2.new(0, 10, 0, 5)
+			nameL.BackgroundTransparency = 1
+			nameL.Text                   = item.name
+			nameL.Font                   = Enum.Font.GothamBold
+			nameL.TextColor3             = T.TEXT
+			nameL.TextXAlignment         = Enum.TextXAlignment.Left
+			nameL.TextYAlignment         = Enum.TextYAlignment.Top
+			nameL.ZIndex                 = row.ZIndex + 1
+			nameL.Parent                 = row
+
+			local pathL: TextLabel = Instance.new("TextLabel")
+			pathL.Name                   = "ResultPath"
+			pathL.BackgroundTransparency = 1
+			pathL.Text                   = item.path
+			pathL.Font                   = Enum.Font.Gotham
+			pathL.TextColor3             = T.TEXT_DIM
+			pathL.TextXAlignment         = Enum.TextXAlignment.Left
+			pathL.TextYAlignment         = Enum.TextYAlignment.Top
+			pathL.ZIndex                 = row.ZIndex + 1
+			pathL.Parent                 = row
+
+			local arr: TextLabel = Instance.new("TextLabel")
+			arr.Size               = UDim2.new(0, 16, 1, 0)
+			arr.AnchorPoint        = Vector2.new(1, 0.5)
+			arr.Position           = UDim2.new(1, -6, 0.5, 0)
+			arr.BackgroundTransparency = 1
+			arr.Text               = "›"
+			arr.Font               = Enum.Font.GothamBold
+			arr.TextScaled         = true
+			arr.TextColor3         = T.ACCENT
+			arr.ZIndex             = row.ZIndex + 1
+			arr.Parent             = row
+			local asc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", arr)
+			asc.MinTextSize = 8
+			asc.MaxTextSize = 18
+
+			row.MouseEnter:Connect(function()       twFast(row, { BackgroundColor3 = T.SURFACE2 }) end)
+			row.MouseLeave:Connect(function()       twFast(row, { BackgroundColor3 = T.SURFACE })  end)
+			row.MouseButton1Down:Connect(function() twFast(row, { BackgroundColor3 = T.ACCENT })   end)
+			row.MouseButton1Up:Connect(function()
+				task.delay(0.12, function() twFast(row, { BackgroundColor3 = T.SURFACE }) end)
+			end)
+			row.MouseButton1Click:Connect(function() _searchJump(item.win, item.entry) end)
+			return { row = row, nameL = nameL, pathL = pathL }
+		end
+
+		-- list again: what is typed decides what the rows are
+		local function refresh()
+			local text = input.Text
+			clear.Visible = text ~= ""
+			for _, r in ipairs(rows) do r.row:Destroy() end
+			rows = {}
+			local say: string? = nil
+			if not string.find(text, "%S") then
+				say = "Type to search"
+			else
+				local found = _searchFilter(text, _searchItems())
+				if #found == 0 then
+					say = "Nothing found"
+				else
+					if #found > _SEARCH_LIMIT then say = "+" .. (#found - _SEARCH_LIMIT) .. " more, type more letters" end
+					for i = 1, math.min(#found, _SEARCH_LIMIT) do rows[i] = makeRow(i, found[i]) end
+				end
+			end
+			if say then note.Text = say end
+			note.Visible    = say ~= nil
+			results.Visible = #rows > 0
+			fitAll(winData.w)
+			updateCanvas()
+		end
+		input:GetPropertyChangedSignal("Text"):Connect(refresh)
+
+		-- what is found changes (a control added, a window closed or renamed): list again, once for a bunch of changes
+		local view: any = { alive = true }
+		local pending = false
+		function view.changed()
+			if not view.alive or pending then return end
+			pending = true
+			task.defer(function()
+				pending = false
+				if view.alive then refresh() end
+			end)
+		end
+		table.insert(_searchViews, view)
+		table.insert(winData.closers, function()
+			view.alive = false
+			for i, v in ipairs(_searchViews) do
+				if v == view then
+					table.remove(_searchViews, i)
+					break
+				end
+			end
+		end)
+
+		refresh()
+		local B = {}
+		function B:Get(): string return input.Text end
+		function B:Set(v: string) input.Text = v or "" end
+		function B:Clear() input.Text = "" end
+		return B
 	end
 
 	function Win:CreateFolder(folderName: string, folderIcon: string?)
@@ -2388,14 +2953,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		tabLbl.BackgroundTransparency = 1
 		tabLbl.Text               = "▶  " .. (folderName or "Folder")
 		tabLbl.Font               = Enum.Font.GothamBold
-		tabLbl.TextScaled         = true
 		tabLbl.TextColor3         = T.TEXT_DIM
 		tabLbl.TextXAlignment     = Enum.TextXAlignment.Left
 		tabLbl.ZIndex             = tabBtn.ZIndex + 1
 		tabLbl.Parent             = tabBtn
-		local ftsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", tabLbl)
-		ftsc.MinTextSize = 7
-		ftsc.MaxTextSize = 12
+		-- a long folder name wraps and the tab grows with it (also each time the arrow in front of it changes)
+		local function fitTab(w: number)
+			local th = _fitLabel(tabLbl, rowWidth(w) - (fTextOffL + 6), _STEPS.row)
+			tabBtn.Size = UDim2.new(1, 0, 0, _rowHeight(th, 30, 10))
+		end
+		track(fitTab)
 
 		-- "holder" is the clipped, animated shell around the folder body. It has NO
 		-- layout of its own, so the accent bar can sit here without being treated as
@@ -2477,9 +3044,11 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 		tabBtn.MouseLeave:Connect(function()
 			if not folderOpen then twFast(tabBtn, { BackgroundColor3 = T.SURFACE2 }) end
 		end)
-		tabBtn.MouseButton1Click:Connect(function()
-			folderOpen    = not folderOpen
+		-- opens or closes the folder: a tap on its tab, or the search going to something inside it
+		local function setOpen(open: boolean)
+			folderOpen    = open
 			tabLbl.Text   = (folderOpen and "▼  " or "▶  ") .. (folderName or "Folder")
+			fitTab(winData.w)
 			twFast(tabLbl, { TextColor3 = folderOpen and T.ACCENT or T.TEXT_DIM })
 			twFast(tabBtn, { BackgroundColor3 = folderOpen and T.SURFACE or T.SURFACE2 })
 			fBar.Visible  = folderOpen
@@ -2490,11 +3059,26 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				setFolderHeight(0, true)
 			end
 			task.delay(0.25, updateCanvas)
-		end)
+		end
+		tabBtn.MouseButton1Click:Connect(function() setOpen(not folderOpen) end)
+
+		-- what the search knows of the folder: its name, whether it is open, how to open it. The folder itself is found in
+		-- the window, and what is made in it is found in the folder (fFind).
+		local folderRec = {
+			name = folderName or "Folder",
+			isOpen = function() return folderOpen end,
+			open = function() setOpen(true) end,
+		}
+		findable(folderRec.name, tabBtn, function() return folderOpen and "SURFACE" or "SURFACE2" end)
+		local function fFind(name: string?, row: any, glow: any?, extra: string?)
+			findable(name, row, "SURFACE", folderRec, extra, glow)
+		end
 
 		local Folder = {}
 		local _fOrder = 0
 		local function fnxt() _fOrder += 1; return _fOrder end
+		-- a row in a folder is as wide as the window's rows, less the padding on the left of the folder's content
+		local function fRowWidth(w: number): number return rowWidth(w) - _FOLDER_PAD end
 
 		local function _fStyle(obj: GuiObject) _corner(obj, 5); _stroke(obj) end
 
@@ -2528,14 +3112,15 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			lbl.BackgroundTransparency = 1
 			lbl.Text                  = text or "Button"
 			lbl.Font                  = Enum.Font.GothamBold
-			lbl.TextScaled            = true
 			lbl.TextColor3            = T.TEXT
 			lbl.TextXAlignment        = Enum.TextXAlignment.Left
 			lbl.ZIndex                = btn.ZIndex + 1
 			lbl.Parent                = lblF
-			local fbsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-			fbsc.MinTextSize = 7
-			fbsc.MaxTextSize = 12
+			local function fit(w: number)
+				local th = _fitLabel(lbl, fRowWidth(w) - (tOffL + 22), _STEPS.row)
+				btn.Size = UDim2.new(1, 0, 0, _rowHeight(th, 32, _ROW_PAD))
+			end
+			track(fit)
 
 			local arr: TextLabel = Instance.new("TextLabel")
 			arr.Size               = UDim2.new(0, 14, 1, 0)
@@ -2549,7 +3134,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			arr.ZIndex             = btn.ZIndex + 1
 			arr.Parent             = btn
 			local fasc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", arr)
-			fasc.MinTextSize = 7
+			fasc.MinTextSize = 8
 			fasc.MaxTextSize = 16
 
 			btn.MouseEnter:Connect(function()      twFast(btn, { BackgroundColor3 = T.SURFACE2 }) end)
@@ -2561,6 +3146,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			btn.MouseButton1Click:Connect(function()
 				if callback then pcall(callback) end
 			end)
+			fFind(text or "Button", btn)
 			updateCanvas(); return btn
 		end
 
@@ -2595,14 +3181,15 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			lbl.BackgroundTransparency = 1
 			lbl.Text                  = text or "Toggle"
 			lbl.Font                  = Enum.Font.GothamBold
-			lbl.TextScaled            = true
 			lbl.TextColor3            = T.TEXT
 			lbl.TextXAlignment        = Enum.TextXAlignment.Left
 			lbl.ZIndex                = row.ZIndex + 1
 			lbl.Parent                = lblF
-			local ftsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-			ftsc2.MinTextSize = 7
-			ftsc2.MaxTextSize = 12
+			local function fit(w: number)
+				local th = _fitLabel(lbl, fRowWidth(w) - (tOffL + 44), _STEPS.row)
+				row.Size = UDim2.new(1, 0, 0, _rowHeight(th, 32, _ROW_PAD))
+			end
+			track(fit)
 
 			local pill: Frame = Instance.new("Frame")
 			pill.Size             = UDim2.new(0, 30, 0, 16)
@@ -2633,6 +3220,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				state = not state; applyState()
 				if callback then pcall(callback, state) end
 			end)
+			fFind(text or "Toggle", row)
 			updateCanvas()
 			local Tv = {}
 			function Tv:Set(v) state = v; applyState() end
@@ -2652,7 +3240,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			_fStyle(cont)
 
 			local lblF: Frame = Instance.new("Frame")
-			lblF.Size                  = UDim2.new(0.6, -8, 0, 18)
+			lblF.Size                  = UDim2.new(1, -56, 0, 18)
 			lblF.Position              = UDim2.new(0, 8, 0, 5)
 			lblF.BackgroundTransparency = 1
 			lblF.Parent                = cont
@@ -2662,13 +3250,9 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			tLbl.BackgroundTransparency = 1
 			tLbl.Text                  = text or "Slider"
 			tLbl.Font                  = Enum.Font.GothamBold
-			tLbl.TextScaled            = true
 			tLbl.TextColor3            = T.TEXT
 			tLbl.TextXAlignment        = Enum.TextXAlignment.Left
 			tLbl.Parent                = lblF
-			local slsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", tLbl)
-			slsc2.MinTextSize = 7
-			slsc2.MaxTextSize = 12
 
 			local numBox: Frame = Instance.new("Frame")
 			numBox.Size             = UDim2.new(0, 34, 0, 18)
@@ -2692,7 +3276,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			valTxt.TextYAlignment     = Enum.TextYAlignment.Center
 			valTxt.Parent             = numBox
 			local fvtsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", valTxt)
-			fvtsc.MinTextSize = 7
+			fvtsc.MinTextSize = 8
 			fvtsc.MaxTextSize = 11
 
 			local bar: Frame = Instance.new("Frame")
@@ -2701,6 +3285,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			bar.BackgroundColor3 = T.SURFACE2
 			bar.Parent           = cont
 			_corner(bar, 3)
+
+			-- the title wraps and keeps its size: the room for it grows, and the bar and the row move down with it
+			local function fit(w: number)
+				local th = _fitLabel(tLbl, fRowWidth(w) - 56, _STEPS.row)
+				local h = _rowHeight(th, 18, 2)
+				lblF.Size    = UDim2.new(1, -56, 0, h)
+				bar.Position = UDim2.new(0, 8, 0, 22 + h)
+				cont.Size    = UDim2.new(1, 0, 0, 38 + h)
+			end
+			track(fit)
 
 			local ip = (val - min) / (max - min)
 			local fill: Frame = Instance.new("Frame")
@@ -2732,6 +3326,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			UIS.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then sliderDrag = false end end)
 			valTxt.FocusLost:Connect(function(enter) if enter then local v = tonumber(valTxt.Text); if v then val = math.clamp(v, min, max); local p = (val-min)/(max-min); fill.Size = UDim2.new(p,0,1,0); knob.Position = UDim2.new(p,0,0.5,0); valTxt.Text = tostring(val); if callback then pcall(callback, val) end else valTxt.Text = tostring(val) end end end)
 
+			fFind(text or "Slider", cont)
 			updateCanvas()
 			local S = {}
 			function S:Set(v) val = math.clamp(v, min, max); local p = (val-min)/(max-min); fill.Size = UDim2.new(p,0,1,0); knob.Position = UDim2.new(p,0,0.5,0); valTxt.Text = tostring(val) end
@@ -2745,16 +3340,18 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			lbl.BackgroundTransparency = 1
 			lbl.Text                  = text or "Label"
 			lbl.Font                  = Enum.Font.GothamMedium
-			lbl.TextScaled            = true
 			lbl.TextColor3            = T.TEXT_DIM
 			lbl.TextXAlignment        = Enum.TextXAlignment.Center
 			lbl.LayoutOrder           = fnxt()
 			lbl.Parent                = content
-			local sc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
-			sc.MaxTextSize = 11
+			local function fit(w: number)
+				local th = _fitLabel(lbl, fRowWidth(w), _STEPS.note)
+				lbl.Size = UDim2.new(1, 0, 0, _rowHeight(th, 20, 6))
+			end
+			track(fit)
 			updateCanvas()
 			local L2 = {}
-			function L2:Set(v: string) lbl.Text = v or "" end
+			function L2:Set(v: string) lbl.Text = v or ""; fit(winData.w) end
 			return L2
 		end
 
@@ -2782,12 +3379,13 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			sLbl.Text                  = string.upper(text or "")
 			sLbl.TextColor3            = T.ACCENT
 			sLbl.Font                  = Enum.Font.GothamBlack
-			sLbl.TextScaled            = true
 			sLbl.TextXAlignment        = Enum.TextXAlignment.Left
 			sLbl.Parent                = sec
-			local sc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", sLbl)
-			sc2.MinTextSize = 6
-			sc2.MaxTextSize = 9
+			local function fit(w: number)
+				local th = _fitLabel(sLbl, fRowWidth(w) - 16, _STEPS.header)
+				sec.Size = UDim2.new(1, 0, 0, _rowHeight(th, 22, 10))
+			end
+			track(fit)
 			updateCanvas()
 		end
 
@@ -2816,14 +3414,10 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			headerLbl2.BackgroundTransparency = 1
 			headerLbl2.Text               = labelText or "Input"
 			headerLbl2.Font               = Enum.Font.GothamBold
-			headerLbl2.TextScaled         = true
 			headerLbl2.TextColor3         = T.TEXT
 			headerLbl2.TextXAlignment     = Enum.TextXAlignment.Left
 			headerLbl2.ZIndex             = cont2.ZIndex + 1
 			headerLbl2.Parent             = cont2
-			local htsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", headerLbl2)
-			htsc2.MinTextSize = 7
-			htsc2.MaxTextSize = 11
 
 			local inputBg2: Frame = Instance.new("Frame")
 			inputBg2.Size             = UDim2.new(1, -14, 0, 20)
@@ -2833,6 +3427,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			inputBg2.Parent           = cont2
 			_corner(inputBg2, 4)
 			_stroke(inputBg2, T.BORDER, 1)
+
+			-- the name wraps and keeps its size: the box and the row move down to make room
+			local function fit(w: number)
+				local th = _fitLabel(headerLbl2, fRowWidth(w) - (tOffL + 8), _STEPS.row)
+				local hh = math.max(15, math.ceil(th))   -- a 12 px line is about 14.4 high: never less than one line
+				headerLbl2.Size   = UDim2.new(1, -(tOffL + 8), 0, hh)
+				inputBg2.Position = UDim2.new(0, 7, 0, 10 + hh)
+				cont2.Size        = UDim2.new(1, 0, 0, 36 + hh)
+			end
+			track(fit)
 
 			local clearBtn2: TextButton = Instance.new("TextButton")
 			clearBtn2.Size               = UDim2.new(0, 16, 0, 16)
@@ -2854,6 +3458,9 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				clearBtn2.Font       = Enum.Font.GothamBold
 				clearBtn2.TextScaled = true
 				clearBtn2.TextColor3 = T.TEXT_DIM
+				local fcsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", clearBtn2)
+				fcsc.MinTextSize = 8
+				fcsc.MaxTextSize = 10
 			end
 
 			local tb2: TextBox = Instance.new("TextBox")
@@ -2871,7 +3478,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			tb2.ZIndex             = cont2.ZIndex + 2
 			tb2.Parent             = inputBg2
 			local tbsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", tb2)
-			tbsc2.MinTextSize = 7
+			tbsc2.MinTextSize = 8
 			tbsc2.MaxTextSize = 10
 
 			tb2.Focused:Connect(function()
@@ -2897,6 +3504,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				if _cxImg2 then twFast(_cxImg2, { ImageColor3 = T.TEXT_DIM }) else clearBtn2.TextColor3 = T.TEXT_DIM end
 			end)
 
+			fFind(labelText or "Input", cont2)
 			updateCanvas()
 			local TB2 = {}
 			function TB2:Get(): string return currentVal end
@@ -2937,14 +3545,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			lbl2.BackgroundTransparency = 1
 			lbl2.Text                  = labelText or "Keybind"
 			lbl2.Font                  = Enum.Font.GothamBold
-			lbl2.TextScaled            = true
 			lbl2.TextColor3            = T.TEXT
 			lbl2.TextXAlignment        = Enum.TextXAlignment.Left
 			lbl2.ZIndex                = cont2.ZIndex + 1
 			lbl2.Parent                = lblF2
-			local ksc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl2)
-			ksc2.MinTextSize = 7
-			ksc2.MaxTextSize = 11
+			-- the name keeps its size and wraps; the row is as tall as the lines need (the key button stays centered)
+			local function fit(w: number)
+				local th = _fitLabel(lbl2, fRowWidth(w) - (tOffL + 74), _STEPS.row)
+				cont2.Size = UDim2.new(1, 0, 0, _rowHeight(th, 32, _ROW_PAD))
+			end
+			track(fit)
 
 			local keyBtn2: TextButton = Instance.new("TextButton")
 			keyBtn2.Size               = UDim2.new(0, 40, 0, 20)
@@ -2960,7 +3570,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			_corner(keyBtn2, 4)
 			_stroke(keyBtn2, T.BORDER, 1)
 			local kbsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", keyBtn2)
-			kbsc2.MinTextSize = 6
+			kbsc2.MinTextSize = 8
 			kbsc2.MaxTextSize = 9
 
 			local clrBtn2: TextButton = Instance.new("TextButton")
@@ -2985,6 +3595,9 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				clrBtn2.Font       = Enum.Font.GothamBold
 				clrBtn2.TextScaled = true
 				clrBtn2.TextColor3 = T.TEXT_DIM
+				local fcsc2: UITextSizeConstraint = Instance.new("UITextSizeConstraint", clrBtn2)
+				fcsc2.MinTextSize = 8
+				fcsc2.MaxTextSize = 10
 			end
 
 			local function stopListening2()
@@ -3027,6 +3640,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				if _kxImg2 then twFast(_kxImg2, { ImageColor3 = T.TEXT_DIM }) else clrBtn2.TextColor3 = T.TEXT_DIM end
 			end)
 
+			fFind(labelText or "Keybind", cont2)
 			updateCanvas()
 			local K2 = {}
 			function K2:Get(): Enum.KeyCode? return boundKey end
@@ -3096,24 +3710,23 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				badge.Parent             = dropBtn
 				_corner(badge, 4)
 				local fbsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", badge)
-				fbsc.MinTextSize = 6
+				fbsc.MinTextSize = 8
 				fbsc.MaxTextSize = 9
 				badgeLbl = badge
 			end
 
+			-- the room the name leaves on the right: the arrow, and the n/max badge of a multi-select
+			local dropRoom = tOffL + (isMulti and 52 or 20)
 			local headLbl: TextLabel = Instance.new("TextLabel")
-			headLbl.Size               = UDim2.new(1, -(tOffL + (isMulti and 52 or 20)), 0, 12)
+			headLbl.Size               = UDim2.new(1, -dropRoom, 0, 12)
 			headLbl.Position           = UDim2.new(0, tOffL, 0, 3)
 			headLbl.BackgroundTransparency = 1
 			headLbl.Text               = headerText or "Dropdown"
 			headLbl.TextColor3         = T.TEXT_DIM
 			headLbl.Font               = Enum.Font.Gotham
-			headLbl.TextScaled         = true
 			headLbl.TextXAlignment     = Enum.TextXAlignment.Left
 			headLbl.ZIndex             = dropBtn.ZIndex + 1
 			headLbl.Parent             = dropBtn
-			local fhdsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", headLbl)
-			fhdsc.MaxTextSize = 10
 
 			local selLbl: TextLabel = Instance.new("TextLabel")
 			selLbl.Name               = "DropValue"
@@ -3123,12 +3736,20 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 			selLbl.Text               = selected
 			selLbl.TextColor3         = T.TEXT
 			selLbl.Font               = Enum.Font.GothamBold
-			selLbl.TextScaled         = true
 			selLbl.TextXAlignment     = Enum.TextXAlignment.Left
 			selLbl.ZIndex             = dropBtn.ZIndex + 1
 			selLbl.Parent             = dropBtn
-			local fsdsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", selLbl)
-			fsdsc.MaxTextSize = 12
+			_fixedText(selLbl, 12)   -- the chosen value is one size on one line, cut with ... when too long
+
+			-- the name above the value wraps (up to 3 lines); the value, the button and the row move down to make room
+			local function fit(w: number)
+				local th = _fitLabel(headLbl, fRowWidth(w) - dropRoom, _STEPS.head)
+				local hh = math.max(12, math.ceil(th))
+				headLbl.Size    = UDim2.new(1, -dropRoom, 0, hh)
+				selLbl.Position = UDim2.new(0, tOffL, 0, 3 + hh)
+				dropBtn.Size    = UDim2.new(1, 0, 0, hh + 28)
+			end
+			track(fit)
 
 			local _fChevDownId = _icon("chevron-down")
 			local _fChevUpId   = _icon("chevron-up")
@@ -3160,6 +3781,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				lbl.ZIndex             = dropBtn.ZIndex + 1
 				lbl.Parent             = dropBtn
 				local fadsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", lbl)
+				fadsc.MinTextSize = 8
 				fadsc.MaxTextSize = 14
 				arrowLbl = lbl
 			end
@@ -3202,13 +3824,11 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				optLbl.BackgroundTransparency = 1
 				optLbl.Text               = v
 				optLbl.Font               = Enum.Font.GothamBold
-				optLbl.TextScaled         = true
 				optLbl.TextColor3         = T.TEXT
 				optLbl.TextXAlignment     = Enum.TextXAlignment.Left
 				optLbl.ZIndex             = opt.ZIndex + 1
 				optLbl.Parent             = opt
-				local fodsc: UITextSizeConstraint = Instance.new("UITextSizeConstraint", optLbl)
-				fodsc.MaxTextSize = 11
+				_fixedText(optLbl, 12)
 
 				-- multi: check box on the right
 				local checkDot: Frame?
@@ -3295,6 +3915,7 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 				twMed(dropFrame, { Size = UDim2.new(1, 0, 0, 0) })
 			end)
 
+			fFind(headerText or "Dropdown", dropBtn)
 			updateCanvas()
 			local D = {}
 			-- single: the picked string, multi: the list of picked strings
@@ -3343,7 +3964,8 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 
 		-- same list as the window's, sized for a folder; it folds up when the folder closes
 		function Folder:ConfigList(headerText: string, items: {string}?, handlers: any, icon: string?)
-			local L = _buildConfigList(content, fnxt, _LIST_DIMS.folder, headerText, icon, items, handlers, updateCanvas)
+			local L, head = _buildConfigList(content, fnxt, _LIST_DIMS.folder, headerText, icon, items, handlers, updateCanvas)
+			fFind(headerText or "Config list", head)
 			table.insert(dropClosers, function() L:Close() end)
 			updateCanvas()
 			return L
@@ -3356,13 +3978,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 
 		-- the same two-controls-on-one-row elements as on the window
 		function Folder:InputRow(placeholder: string, buttonText: string, callback: ((string) -> ())?)
-			local IR = _buildInputRow(content, fnxt, _ROW_DIMS.folder, placeholder, buttonText, callback)
+			local IR, row = _buildInputRow(content, fnxt, _ROW_DIMS.folder, placeholder, buttonText, callback)
+			fFind(buttonText, row, IR.Button, placeholder)
 			updateCanvas()
 			return IR
 		end
 
 		function Folder:ButtonRow(leftText: string, leftCallback: (() -> ())?, rightText: string, rightCallback: (() -> ())?)
-			local BR = _buildButtonRow(content, fnxt, _ROW_DIMS.folder, leftText, leftCallback, rightText, rightCallback)
+			local BR, row = _buildButtonRow(content, fnxt, _ROW_DIMS.folder, leftText, leftCallback, rightText, rightCallback)
+			fFind(leftText, row, BR.Left)
+			fFind(rightText, row, BR.Right)
 			updateCanvas()
 			return BR
 		end
@@ -3372,6 +3997,16 @@ function Lib:CreateWindow(title: string, titleIcon: string?)
 
 	updateCanvas()
 	return Win
+end
+
+-- The search window: a window with a search box that lists what the other windows hold and jumps to what is tapped.
+-- There is one; asking again gives it back, until it is closed. title, icon and placeholder are optional.
+function Lib:CreateSearch(title: string?, icon: string?, placeholder: string?)
+	if _searchWin then return _searchWin end
+	local win = Lib:CreateWindow(title or "Search", icon, { hidden = true, onClose = function() _searchWin = nil end })
+	win:SearchBox(placeholder)   -- (the box has the default hint)
+	_searchWin = win
+	return win
 end
 
 -- ============================================================
